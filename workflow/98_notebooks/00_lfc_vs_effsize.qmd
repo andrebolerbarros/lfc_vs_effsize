@@ -1,0 +1,291 @@
+---
+title: "DESeq2: raw and shrunk log2 fold changes versus effect size"
+author: "Andre Barros"
+format:
+  html:
+    embed-resources: true
+    toc: true
+    code-fold: true
+---
+
+How do the raw log2 fold change (LFC), the shrunk LFC and a standardized effect size differ, and which comes closest to the truth?
+
+```{r}
+#| label: setup
+#| message: false
+#| warning: false
+library(DESeq2)
+library(dplyr)
+library(tidyr)
+library(ggplot2)
+```
+
+## Quantities
+
+For gene $g$ with mean count $\mu_g$ and dispersion $\alpha_g$, the variance of a negative binomial count is $\mu_g + \alpha_g\mu_g^2$. By the delta method, the standard deviation of one observation on the log2 scale is approximately
+
+$$\sigma_g = \sqrt{1/\mu_g + \alpha_g}\,/\ln 2 ,$$
+
+so a standardized effect size is $d_g = \text{LFC}_g / \sigma_g$.
+
+| Quantity | Meaning |
+|---|---|
+| raw LFC | DESeq2 maximum likelihood estimate |
+| apeglm, ashr | shrunk LFC from `lfcShrink()` |
+| `d_hat` | $d$ computed from the raw LFC, `baseMean` and the DESeq2 dispersion |
+| `true_lfc`, `d_true` | the same quantities from the values used to simulate the data |
+
+LFC answers "how large is the change?". $d$ answers "how large is it compared with the noise between samples?".
+
+## Simulation
+
+15,000 genes, two groups of $N$ samples. `makeExampleDESeqDataSet()` has `betaSD = 0` by default (no gene truly changes), so it is set to 1 here: true LFCs are drawn from $N(0, 1)$.
+
+```{r}
+run <- function(N, seed) {
+  set.seed(seed)
+  dds <- makeExampleDESeqDataSet(n = 15000, m = 2 * N, betaSD = 1)   # m = total samples
+  truth <- mcols(dds)[, c("trueIntercept", "trueBeta", "trueDisp")]
+  dds <- DESeq(dds, quiet = TRUE)
+  coef <- "condition_B_vs_A"
+  res <- results(dds, name = coef)
+  data.frame(
+    N = N,
+    baseMean = res$baseMean,
+    alpha = dispersions(dds),
+    raw = res$log2FoldChange,
+    apeglm = lfcShrink(dds, coef = coef, type = "apeglm", quiet = TRUE)$log2FoldChange,
+    ashr = lfcShrink(dds, coef = coef, type = "ashr", quiet = TRUE)$log2FoldChange,
+    padj = res$padj,
+    stat = res$stat,
+    true_lfc = truth$trueBeta,
+    true_mu = (2^truth$trueIntercept + 2^(truth$trueIntercept + truth$trueBeta)) / 2,
+    true_alpha = truth$trueDisp
+  ) |>
+    filter(!is.na(raw)) |>
+    mutate(d_hat = raw / (sqrt(1 / baseMean + alpha) / log(2)),
+           d_true = true_lfc / (sqrt(1 / true_mu + true_alpha) / log(2)),
+           counts = cut(baseMean, c(0, 10, 100, 1000, Inf), right = FALSE,
+                        labels = c("<10", "10-100", "100-1000", ">=1000")))
+}
+Ns <- c(3, 5, 10, 20)
+all <- bind_rows(Map(run, Ns, seq_along(Ns)))
+one <- filter(all, N == 3)
+```
+
+Check of the formula on one gene, and of the simulated truth:
+
+```{r}
+g <- one[which.max(one$baseMean), ]
+c(d_hat = g$d_hat, by_hand = g$raw * log(2) / sqrt(1 / g$baseMean + g$alpha))
+summary(one$true_lfc)
+```
+
+## One dataset, 3 samples per group
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+long <- one |>
+  pivot_longer(c(raw, apeglm, ashr), names_to = "estimate", values_to = "lfc") |>
+  mutate(estimate = factor(estimate, c("raw", "apeglm", "ashr")))
+ggplot(long, aes(d_hat, lfc, colour = counts)) +
+  geom_point(size = 0.6, alpha = 0.6) +
+  facet_wrap(~estimate) +
+  scale_colour_viridis_d(name = "mean count") +
+  guides(colour = guide_legend(override.aes = list(size = 2, alpha = 1))) +
+  labs(x = "d_hat", y = "log2 fold change")
+```
+
+How much does shrinkage move each gene?
+
+```{r}
+#| fig-width: 10
+#| fig-height: 4
+ggplot(one, aes(d_hat, apeglm - raw, colour = counts)) +
+  geom_point(size = 0.7, alpha = 0.6) +
+  facet_wrap(~ ifelse(!is.na(padj) & padj < 0.1, "padj < 0.1", "not significant")) +
+  scale_colour_viridis_d(name = "mean count") +
+  guides(colour = guide_legend(override.aes = list(size = 2, alpha = 1))) +
+  labs(x = "d_hat", y = "apeglm LFC - raw LFC")
+```
+
+```{r}
+one |>
+  group_by(counts) |>
+  summarise(genes = n(),
+            median_abs_change_apeglm = median(abs(apeglm - raw)),
+            median_abs_change_ashr = median(abs(ashr - raw)),
+            median_dispersion = median(alpha))
+```
+
+## `d_hat` is closely tied to the Wald statistic
+
+With two groups of $N$ samples, the standard error of the LFC is approximately $\sigma_g\sqrt{2/N}$. So DESeq2's Wald statistic $z = \text{LFC}/\text{SE}$ is approximately $d_g\sqrt{N/2}$:
+
+```{r}
+all |>
+  group_by(N) |>
+  summarise(expected_ratio = sqrt(2 / N[1]),
+            median_d_over_z = median(d_hat / stat, na.rm = TRUE),
+            correlation = cor(d_hat, stat, use = "complete.obs"))
+```
+
+In other words, `d_hat` carries almost the same ranking information as the test statistic, with the sample size divided out.
+
+## Against the truth
+
+```{r}
+#| fig-width: 10
+#| fig-height: 7
+truth_long <- long |> mutate(estimate = paste("LFC:", estimate))
+ggplot(truth_long, aes(true_lfc, lfc)) +
+  geom_point(size = 0.4, alpha = 0.3) +
+  geom_abline(colour = "firebrick") +
+  facet_wrap(~ factor(estimate, paste("LFC:", c("raw", "apeglm", "ashr")))) +
+  coord_cartesian(ylim = c(-8, 8)) +
+  labs(x = "true LFC", y = "estimated LFC")
+ggplot(all, aes(d_true, d_hat)) +
+  geom_point(size = 0.4, alpha = 0.2) +
+  geom_abline(colour = "firebrick") +
+  facet_wrap(~N, nrow = 1, labeller = label_both) +
+  coord_cartesian(xlim = c(-6, 6), ylim = c(-10, 10)) +
+  labs(x = "true d", y = "d_hat")
+```
+
+## Across sample sizes
+
+Error of each LFC estimate (root mean square), overall and by mean count:
+
+```{r}
+rmse <- function(est, truth) sqrt(mean((est - truth)^2, na.rm = TRUE))
+all |>
+  group_by(N) |>
+  summarise(across(c(raw, apeglm, ashr), \(x) rmse(x, true_lfc))) |>
+  knitr::kable(digits = 3)
+all |>
+  group_by(N, counts) |>
+  summarise(across(c(raw, apeglm, ashr), \(x) rmse(x, true_lfc)), .groups = "drop") |>
+  knitr::kable(digits = 3)
+```
+
+Ranking genes by the absolute value of each score, against two different truths: the largest **fold changes** and the largest **standardized effects**.
+
+```{r}
+scores <- c("raw", "apeglm", "ashr", "d_hat")
+ranking <- all |>
+  group_by(N) |>
+  group_modify(\(d, k) {
+    top <- function(x) order(abs(x), decreasing = TRUE)[1:200]
+    bind_rows(lapply(scores, function(s) data.frame(
+      score = s,
+      spearman_true_lfc = cor(abs(d[[s]]), abs(d$true_lfc), method = "spearman"),
+      spearman_true_d = cor(abs(d[[s]]), abs(d$d_true), method = "spearman"),
+      top200_true_lfc = length(intersect(top(d[[s]]), top(d$true_lfc))) / 200,
+      top200_true_d = length(intersect(top(d[[s]]), top(d$d_true))) / 200)))
+  }) |>
+  ungroup()
+knitr::kable(ranking, digits = 3)
+```
+
+## What this shows
+
+**Shrinkage mostly acts on low counts.** At 3 samples per group, apeglm moves the LFC by a median of 0.90 for genes with mean count below 10, against 0.13 for counts of 100 to 1000. In this simulation low counts also have high dispersion, so the two causes cannot be separated.
+
+**Shrunk LFCs are closer to the true LFC.** At 3 per group the root-mean-square error falls from 1.11 (raw) to 0.71 (apeglm) and 0.66 (ashr). The advantage shrinks as $N$ grows and is essentially absent for high counts.
+
+**The difference is at the top of the list.** Over all genes, raw and shrunk LFCs rank the true fold changes about equally well. Among the top 200, the raw LFC finds fewer of the truly largest changes, far fewer with few samples (0.10 against 0.33 at $N = 3$).
+
+**LFC and $d$ answer different questions.** For the largest true *fold changes*, ashr did best at every $N$. For the largest true *standardized effects*, `d_hat` did best, increasingly so with more samples (0.42 of the top 200 at $N = 3$, 0.77 at $N = 20$). At larger $N$, `d_hat` is clearly worse than the LFC estimates at finding large fold changes.
+
+**The two shrinkage methods behave differently.** apeglm pulls small, noisy effects strongly towards zero and leaves large ones; ashr, here, follows `d_hat` almost monotonically.
+
+## Caveats
+
+- `d_hat` is built from the raw LFC, so agreement between those two is partly automatic. The comparison with the truth is the fair one.
+- True LFCs are drawn from a normal distribution, a friendly case for shrinkage priors. Real data may have a few very large changes.
+- One simulated dataset per sample size: small differences between methods should not be over-read.
+
+# Appendix: p-value calibration under the null
+
+If nothing changes, p-values should be roughly uniform.
+
+## DESeq2
+
+```{r}
+#| fig-width: 14
+#| fig-height: 8
+null_run <- function(N, seed) {
+  set.seed(seed)
+  dds <- DESeq(makeExampleDESeqDataSet(n = 15000, m = 2 * N), quiet = TRUE)   # betaSD = 0
+  as.data.frame(results(dds, name = "condition_B_vs_A", independentFiltering = FALSE)) |>
+    filter(!is.na(pvalue)) |>
+    mutate(N = N, counts = cut(baseMean, c(0, 10, 100, 1000, Inf), right = FALSE,
+                               labels = c("<10", "10-100", "100-1000", ">=1000")))
+}
+null_Ns <- c(2, 3, 4, 5, 10, 15)
+null_res <- bind_rows(Map(null_run, null_Ns, 100 + seq_along(null_Ns)))
+ggplot(null_res, aes(pvalue)) +
+  geom_histogram(boundary = 0, binwidth = 0.05, colour = "black", fill = "grey70") +
+  facet_grid(counts ~ N, scales = "free_y", labeller = label_both)
+null_res |>
+  group_by(N, counts) |>
+  summarise(p_below_0.05 = mean(pvalue < 0.05), .groups = "drop") |>
+  pivot_wider(names_from = counts, values_from = p_below_0.05) |>
+  knitr::kable(digits = 3)
+```
+
+At 2 or 3 samples per group, low-count genes are conservative and high-count genes reject somewhat too often. The `>=1000` class holds few genes, so its proportions are noisy.
+
+## A simpler case: the t-test
+
+```{r}
+#| fig-width: 9
+#| fig-height: 6
+set.seed(10)
+t_res <- bind_rows(lapply(c(2, 3, 4, 5, 10, 15, 20, 30, 50), function(N) {
+  data.frame(N = N, pval = replicate(1000, t.test(rnorm(N), rnorm(N))$p.value))
+}))
+ggplot(t_res, aes(pval)) +
+  geom_histogram(boundary = 0, binwidth = 0.05, colour = "black", fill = "grey70") +
+  facet_wrap(~N, labeller = label_both)
+```
+
+These are Welch tests (the `t.test` default). They are close to uniform, except that very small p-values are rare at $N = 2$.
+
+## Negative binomial regression
+
+Counts with mean 10 and dispersion $\alpha$ (`size = 1/alpha`), fitted with `MASS::glm.nb`; 2,000 repeats per setting.
+
+```{r}
+#| warning: false
+#| fig-width: 11
+#| fig-height: 6
+set.seed(11)
+glm_p <- function(N, alpha) {
+  d <- data.frame(y = rnbinom(2 * N, mu = 10, size = 1 / alpha),
+                  g = rep(c("A", "B"), each = N))
+  tryCatch(coef(summary(MASS::glm.nb(y ~ g, data = d)))[2, 4], error = function(e) NA_real_)
+}
+nb_res <- expand_grid(alpha = c(0.5, 1, 2), N = c(3, 5, 10, 20, 30)) |>
+  rowwise() |>
+  mutate(pval = list(replicate(2000, glm_p(N, alpha)))) |>
+  ungroup() |>
+  unnest(pval)
+ggplot(filter(nb_res, !is.na(pval)), aes(pval)) +
+  geom_histogram(boundary = 0, binwidth = 0.05, colour = "black", fill = "grey70") +
+  facet_grid(alpha ~ N, scales = "free_y", labeller = label_both)
+nb_res |>
+  group_by(alpha, N) |>
+  summarise(failed_fits = sum(is.na(pval)), p_below_0.05 = mean(pval < 0.05, na.rm = TRUE),
+            .groups = "drop") |>
+  knitr::kable(digits = 3)
+```
+
+With few samples, `glm.nb` rejects far too often under the null: up to about 30% at 3 per group with $\alpha = 2$, instead of 5%. It approaches 5% by 20 to 30 per group.
+
+## Session info
+
+```{r}
+sessionInfo()
+```

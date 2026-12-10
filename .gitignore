@@ -1,0 +1,16 @@
+# local files
+/data/
+/results/
+/workflow/WorkflowSummary.md
+/workflow/98_notebooks/00_lfc_vs_effsize_original.qmd
+
+.Rhistory
+.RData
+.Rproj.user/
+.quarto/
+*.rmarkdown
+*_files/
+*_cache/
+.DS_Store
+Thumbs.db
+desktop.ini
